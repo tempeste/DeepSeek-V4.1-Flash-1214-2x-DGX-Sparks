@@ -1,0 +1,395 @@
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+index 0cde01a5..15b463e4 100644
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -1381,4 +1381,178 @@ dsv41_engram_fuse_dec(uint16_t* __restrict__ X, long long x_stride,
+         }
+     }
+ }
++
++// Anchor-protected Free-Ride Expert Coalescing (0091):
++// Single-CTA (256 threads), CUDA-Graph-safe, < 1.5 us per MoE layer.
++// Reads device rowtab rslot[R] (int32) and wslot[R] (int64) to classify each row:
++//   wslot[r] < 0                              -> padding row (drop routed experts)
++//   wslot[r] >= 0 && (r == 0 || rslot changed) -> anchor row (depth 0, 100% protected)
++//   otherwise                                 -> speculative row (depth >= 1)
++// Pass 1 marks mandatory experts in s_mand[E]: all anchor experts + top spec_min (depth==1)
++// or spec_deep (depth>=2) experts + any expert with w_norm >= tau_spec.
++// Pass 2 drops unshared weak speculative experts (s_mand[eid] == 0) to (drop_id, 0.0f)
++// and renormalizes surviving routed weights to scale (fp16-rounded like kit_weights).
++// Shared expert slot (k == topk, eid == E) is never modified.
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_coalesce_experts(int* __restrict__ pick, float* __restrict__ wts,
++                       const int* __restrict__ rslot, const long long* __restrict__ wslot,
++                       int R, int slots, int topk, int E, int drop_id, float scale,
++                       int spec_min, int spec_deep, float tau_spec,
++                       int wide_anchors, int wide_min, int wide_deep, float wide_tau) {
++    __shared__ __align__(16) uint32_t s_mand[512];
++    __shared__ __align__(16) float s_w[64][8];
++    __shared__ __align__(16) float s_sum[64];
++    __shared__ __align__(16) int s_depth[64];
++    __shared__ int s_anchors;
++
++    const int tid = threadIdx.x;
++    if (R < 2 || R > 64 || topk <= 0 || topk > 8 || E <= 0 || E > 512) return;
++
++    for (int e = tid; e < E; e += 256) s_mand[e] = 0u;
++
++    if (tid == 0) {
++        int cur_slot = -999;
++        int depth = 0;
++        int anchors = 0;
++        for (int r = 0; r < R; ++r) {
++            if (wslot[r] < 0LL) {
++                s_depth[r] = -1;
++            } else {
++                const int sl = rslot[r];
++                if (r == 0 || sl != cur_slot) {
++                    cur_slot = sl;
++                    depth = 0;
++                    anchors++;
++                } else {
++                    depth++;
++                }
++                s_depth[r] = depth;
++            }
++        }
++        s_anchors = anchors;
++    }
++
++    if (tid < R) {
++        float rsum = 0.0f;
++        for (int k = 0; k < topk; ++k) {
++            const int eid = pick[tid * slots + k];
++            const float wk = (eid >= 0 && eid < E) ? wts[tid * slots + k] : 0.0f;
++            s_w[tid][k] = wk;
++            if (wk > 0.0f) rsum += wk;
++        }
++        s_sum[tid] = (rsum > 1e-8f) ? rsum : 1.0f;
++    }
++    __syncthreads();
++
++    // Pass 1a: build mandatory expert bitmap s_mand[E] from anchors (depth 0) and depth-1 rows
++    const int total = R * topk;
++    for (int idx = tid; idx < total; idx += 256) {
++        const int r = idx / topk;
++        const int k = idx - r * topk;
++        const int depth = s_depth[r];
++        if (depth < 0 || depth >= 2) continue;
++        const int eid = pick[r * slots + k];
++        if (eid < 0 || eid >= E) continue;
++        const float wk = s_w[r][k];
++        if (wk <= 0.0f) continue;
++
++        if (depth == 0) {
++            s_mand[eid] = 1u;
++        } else {
++            int rank = 0;
++            for (int j = 0; j < topk; ++j) {
++                const float wj = s_w[r][j];
++                if (wj > wk || (wj == wk && j < k)) ++rank;
++            }
++            const float w_norm = wk / s_sum[r];
++            const bool wide = (s_anchors >= wide_anchors);
++            const int mk = wide ? wide_min : spec_min;
++            const float tau = wide ? wide_tau : tau_spec;
++            if (rank < mk || w_norm >= tau) {
++                s_mand[eid] = 1u;
++            }
++        }
++    }
++    __syncthreads();
++
++    // Pass 1b (0097 free-ride-first guard for depth >= 2): if a deep speculative row already
++    // free-rides on >= 2 active experts (or >= 45% router mass) in s_mand, skip adding any new
++    // mandatory expert to DRAM; otherwise keep its top-mk / >=tau experts so no row ever starves.
++    if (tid < R) {
++        const int r = tid;
++        const int depth = s_depth[r];
++        if (depth >= 2) {
++            int hits = 0;
++            float hit_w = 0.0f;
++            for (int k = 0; k < topk; ++k) {
++                const int eid = pick[r * slots + k];
++                const float wk = s_w[r][k];
++                if (eid >= 0 && eid < E && wk > 0.0f && s_mand[eid] != 0u) {
++                    hits++;
++                    hit_w += wk;
++                }
++            }
++            if (hits < 2 && (hit_w / s_sum[r]) < 0.45f) {
++                const bool wide = (s_anchors >= wide_anchors);
++                const int mk = wide ? wide_deep : spec_deep;
++                const float tau = wide ? wide_tau : tau_spec;
++                for (int k = 0; k < topk; ++k) {
++                    const int eid = pick[r * slots + k];
++                    const float wk = s_w[r][k];
++                    if (eid < 0 || eid >= E || wk <= 0.0f) continue;
++                    int rank = 0;
++                    for (int j = 0; j < topk; ++j) {
++                        const float wj = s_w[r][j];
++                        if (wj > wk || (wj == wk && j < k)) ++rank;
++                    }
++                    if (rank < mk || (wk / s_sum[r]) >= tau) {
++                        s_mand[eid] = 1u;
++                    }
++                }
++            }
++        }
++    }
++    __syncthreads();
++
++    // Pass 2: prune unshared weak speculative slots & renormalize (one thread per row)
++    if (tid < R) {
++        const int r = tid;
++        const int depth = s_depth[r];
++        if (depth < 0) {
++            for (int k = 0; k < topk; ++k) {
++                pick[r * slots + k] = drop_id;
++                wts[r * slots + k] = 0.0f;
++            }
++        } else if (depth >= 1) {
++            int dropped = 0;
++            float ks = 0.0f;
++            for (int k = 0; k < topk; ++k) {
++                const int pos = r * slots + k;
++                const int eid = pick[pos];
++                const float wk = s_w[r][k];
++                if (eid >= 0 && eid < E && wk > 0.0f) {
++                    if (s_mand[eid] == 0u) {
++                        pick[pos] = drop_id;
++                        wts[pos] = 0.0f;
++                        dropped = 1;
++                    } else {
++                        ks += wk;
++                    }
++                }
++            }
++            if (dropped && ks > 1e-8f) {
++                const float inv_ks = scale / ks;
++                for (int k = 0; k < topk; ++k) {
++                    const int pos = r * slots + k;
++                    const int eid = pick[pos];
++                    if (eid >= 0 && eid < E) {
++                        const float nw = s_w[r][k] * inv_ks;
++                        wts[pos] = __half2float(__float2half_rn(nw));
++                    }
++                }
++            }
++        }
++    }
++}
++
+ }  // namespace dsv41_glue
+diff --git a/zig/src/families/deepseek_v41/batch_graph.zig b/zig/src/families/deepseek_v41/batch_graph.zig
+index cb83eb5d..79b92a88 100644
+--- a/zig/src/families/deepseek_v41/batch_graph.zig
++++ b/zig/src/families/deepseek_v41/batch_graph.zig
+@@ -77,6 +77,26 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+         return error.NotEngram;
+     }
+     if (std.mem.eql(u8, step, "kx_dense")) return b.exchange(r, c);
++    if (std.mem.eql(u8, step, "coalesce_experts")) {
++        const pick = try r.tensorAddr(c.args[0].arg.t);
++        const wts = try r.tensorAddr(c.args[1].arg.t);
++        const n_rows: usize = @intCast(c.args[2].arg.i);
++        const slots: usize = @intCast(c.args[3].arg.i);
++        const topk: usize = @intCast(c.args[4].arg.i);
++        const n_exp: usize = @intCast(c.args[5].arg.i);
++        const drop_id: usize = @intCast(c.args[6].arg.i);
++        const scale: f32 = @floatCast(c.args[7].arg.f);
++        const spec_min: usize = @intCast(c.args[8].arg.i);
++        const spec_deep: usize = @intCast(c.args[9].arg.i);
++        const tau_spec: f32 = @floatCast(c.args[10].arg.f);
++        const wide_anchors: usize = @intCast(c.args[11].arg.i);
++        const wide_min: usize = @intCast(c.args[12].arg.i);
++        const wide_deep: usize = @intCast(c.args[13].arg.i);
++        const wide_tau: f32 = @floatCast(c.args[14].arg.f);
++        const rslot = b.tab.dev.ptr + rowtab.rslot32Offset(b.cap);
++        const wslot = b.tab.dev.ptr + rowtab.colOffset(.wslot, b.cap);
++        return k.coalesceExperts(pick, wts, rslot, wslot, n_rows, slots, topk, n_exp, drop_id, scale, spec_min, spec_deep, tau_spec, wide_anchors, wide_min, wide_deep, wide_tau);
++    }
+     if (std.mem.eql(u8, step, "trace")) {
+         if (f.layer_hash == null) return error.TracedRows;
+         return @import("layer_hash_forward.zig").batch(f, r, c, b.hash_mix, b.hash_ids);
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 0a497206..616411bc 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -95,6 +95,16 @@ pub const Options = struct {
+     /// TF_DSV41_DS_EXPERT_TOPP / _MODE (proposal-only, 100% unbiased): selective DSpark MoE top-p pruning (default off)
+     ds_expert_topp: ?f64 = null,
+     ds_expert_topp_mode: u8 = 1,
++    /// 0091: Anchor-protected Free-Ride Expert Coalescing (0=off, 1=protect 0,1,14,37-39, 2=protect 0,1,38-39, 3=protect 0,39)
++    coalesce_mode: u8 = 0,
++    coalesce_spec_min: u8 = 2,
++    coalesce_spec_deep: u8 = 1,
++    coalesce_tau: f64 = 0.35,
++    coalesce_min_rows: i64 = 2,
++    coalesce_wide_anchors: u8 = 3,
++    coalesce_wide_min: u8 = 2,
++    coalesce_wide_deep: u8 = 1,
++    coalesce_wide_tau: f64 = 0.40,
+     /// after each block, its streams with the last post applied out of place, to glue step "trace" (never served)
+     trace: bool = false,
+     /// DSpark's taps: boundaries entering target layers write the streams' mean into "w.taps" bf16 [n, 3 x hidden]
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index 6d1e8ce0..1df54df5 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -196,7 +196,14 @@ pub fn moe(e: *E, L: u32) !void {
+     // router_gemv.config / row_tile: the narrow kernel's (2, 0) to 16 rows, then the prefill config (block_wide.zig)
+     const rc = wide.routerCfg(n);
+     // the route groups in its tail only on the narrow kernel (<= 16 rows) and GE <= 512; else upstream's group follows
+-    const grouped = fold and rc[2] == 0 and Et <= 512;
++    const coalesce_layer = switch (e.o.coalesce_mode) {
++        1 => L >= 2 and L <= 36 and L != 14,
++        2 => L >= 2 and L <= 37,
++        3 => L >= 1 and L <= 38,
++        else => false,
++    };
++    const coalesce_on = backbone and e.o.rows and e.o.coalesce_mode > 0 and n >= e.o.coalesce_min_rows and n <= 64 and coalesce_layer;
++    const grouped = fold and rc[2] == 0 and Et <= 512 and !coalesce_on;
+     const scale: f64 = E.dec(e.cfg.routed_scale);
+     try e.ext("tf_dsv41_router_gemv_v2.route", &.{
+         x,                                                       try e.weight("L{d}.moe.gate", .{L}, .bf16, &.{ ex.count, D }),
+@@ -259,6 +266,18 @@ pub fn moe(e: *E, L: u32) !void {
+         }
+         try e.glue("kit_weights", &.{ wts, try e.buf("L.wts16", .{}, .f32, &.{ n, slots }) });
+     }
++    if (coalesce_on) {
++        try e.glue("coalesce_experts", &.{
++            pick,                               wts,
++            .{ .i = n },                        .{ .i = slots },
++            .{ .i = ex.topk },                  .{ .i = ex.count },
++            .{ .i = Et },                       .{ .f = scale },
++            .{ .i = e.o.coalesce_spec_min },    .{ .i = e.o.coalesce_spec_deep },
++            .{ .f = e.o.coalesce_tau },         .{ .i = e.o.coalesce_wide_anchors },
++            .{ .i = e.o.coalesce_wide_min },    .{ .i = e.o.coalesce_wide_deep },
++            .{ .f = e.o.coalesce_wide_tau },
++        });
++    }
+     const group_rot = !grouped and e.o.router_group_rot and n <= 64 and slots <= 9 and Et <= 512 and D == 5120;
+     if (!grouped and !group_rot) try e.ext("tensorfold_exl3_experts_v1.group", &.{ pick, uids, ucount, members, .{ .i = n }, .{ .i = slots }, .{ .i = Et } });
+     const pre = try e.fmt("s.L{d}.ex", .{L});
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+index 9fab7e9e..ddce6964 100644
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -615,3 +615,48 @@ pub fn engramFuseDec(o: Ops, x: u64, x_stride: i64, kv: u64, kv_stride: i64, qk:
+     a.add(@as(c_int, @intFromBool(has_gate)));
+     try o.go(f, .{ 4, rows, 1 }, 128, 0, null, &a);
+ }
++
++
++/// Anchor-protected Free-Ride Expert Coalescing (0091).
++pub fn coalesceExperts(
++    o: Ops,
++    pick: u64,
++    wts: u64,
++    rslot: u64,
++    wslot: u64,
++    R: usize,
++    slots: usize,
++    topk: usize,
++    E: usize,
++    drop_id: usize,
++    scale: f32,
++    spec_min: usize,
++    spec_deep: usize,
++    tau_spec: f32,
++    wide_anchors: usize,
++    wide_min: usize,
++    wide_deep: usize,
++    wide_tau: f32,
++) !void {
++    const f = o.f.coalesce_experts orelse return;
++    if (R < 2 or R > 64) return;
++    var a: cuda.Args = .{};
++    a.add(pick);
++    a.add(wts);
++    a.add(rslot);
++    a.add(wslot);
++    a.add(@as(c_int, @intCast(R)));
++    a.add(@as(c_int, @intCast(slots)));
++    a.add(@as(c_int, @intCast(topk)));
++    a.add(@as(c_int, @intCast(E)));
++    a.add(@as(c_int, @intCast(drop_id)));
++    a.add(scale);
++    a.add(@as(c_int, @intCast(spec_min)));
++    a.add(@as(c_int, @intCast(spec_deep)));
++    a.add(tau_spec);
++    a.add(@as(c_int, @intCast(wide_anchors)));
++    a.add(@as(c_int, @intCast(wide_min)));
++    a.add(@as(c_int, @intCast(wide_deep)));
++    a.add(wide_tau);
++    try o.go(f, .{ 1, 1, 1 }, 256, 0, null, &a);
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 131e88a2..97d2c8e4 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -91,6 +91,7 @@ pub const Functions = struct {
+     iota_vis: ?cuda.Function = null,
+     /// glue.cu's native sm_121 Engram _fuse_dec epilogue (0114b: TF_DSV41_CUDA_FUSE_DEC); optional
+     engram_fuse_dec: ?cuda.Function = null,
++    coalesce_experts: ?cuda.Function = null,
+     pfglue: [pfglue.syms.len]cuda.Function, // pfglue.syms order
+     /// 0114a (TF_DSV41_ENGRAM_WKV_FP8): resolved post-catalog from m_rg (`router_gemv.cu` / `engram_fp8.cuh`)
+     engram_fp8: ?EngramFp8 = null,
+@@ -191,6 +192,7 @@ pub const Functions = struct {
+         f.ds_stage_rows = m_glue.function(glue.ds_stage_rows_sym) catch null;
+         f.iota_vis = m_glue.function("dsv41_iota_vis") catch null;
+         f.engram_fuse_dec = m_glue.function("dsv41_engram_fuse_dec") catch null;
++        f.coalesce_experts = m_glue.function("dsv41_coalesce_experts") catch null;
+         f.vs_choose = m_glue.function(glue.vs_choose_sym) catch null;
+         inline for (pfglue.syms, 0..) |name, i| f.pfglue[i] = try m_pfglue.function(name);
+         f.engram_fp8 = null;
+@@ -967,6 +969,7 @@ pub const Ops = struct {
+     pub const carry = glue_ops.carry;
+     pub const iotaVis = glue_ops.iotaVis;
+     pub const engramFuseDec = glue_ops.engramFuseDec;
++    pub const coalesceExperts = glue_ops.coalesceExperts;
+     pub const dsCompactFinal = glue_ops.dsCompactFinal;
+ 
+     /// tfl2pf launch_segments: (address, bytes) table prefetched to L2 (bulk: cp.async.bulk.prefetch).
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index ba49c226..713cef10 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -72,6 +72,15 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     f.opts.ds_l2pf_mask = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_DS_L2PF_MASK", 8));
+     f.opts.ds_expert_topp = try @import("sys").environment.read(?f64, "TF_DSV41_DS_EXPERT_TOPP", null);
+     f.opts.ds_expert_topp_mode = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_DS_EXPERT_TOPP_MODE", 1));
++    f.opts.coalesce_mode = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_COALESCE_MODE", 0));
++    f.opts.coalesce_spec_min = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_COALESCE_SPEC_MIN", 2));
++    f.opts.coalesce_spec_deep = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_COALESCE_SPEC_DEEP", 1));
++    f.opts.coalesce_tau = try @import("sys").environment.read(f64, "TF_DSV41_COALESCE_TAU", 0.35);
++    f.opts.coalesce_min_rows = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_COALESCE_MIN_ROWS", 2));
++    f.opts.coalesce_wide_anchors = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_COALESCE_WIDE_ANCHORS", 3));
++    f.opts.coalesce_wide_min = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_COALESCE_WIDE_MIN", 2));
++    f.opts.coalesce_wide_deep = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_COALESCE_WIDE_DEEP", 1));
++    f.opts.coalesce_wide_tau = try @import("sys").environment.read(f64, "TF_DSV41_COALESCE_WIDE_TAU", 0.40);
+     f.opts.l2pf_o_no_ix = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_O_NO_IX", false);
+     f.opts.l2pf_f2 = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_F2", false);
+     f.opts.l2pf_engram_late = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_ENGRAM_LATE", true);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index cc6cb642..0f963a6f 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -171,6 +171,15 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_MHC_PROJ_DEFER", .scope = .dsv41, .kind = .u32, .only = &.{ 0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15 }, .forms = "0 (off), 1..5 (all), or 11..15 (backbone-only) for 0059 ALL4 boundary + fused deferred proj_coef" },
+     .{ .name = "TF_DSV41_MHC_PROJ_MIN_ROWS", .scope = .dsv41, .kind = .u32, .max = 64, .forms = "0..64 (0059 minimum window rows n to activate deferred proj_coef; default 0)" },
+     .{ .name = "TF_DSV41_MHC_PROJ_SPIN", .scope = .dsv41, .kind = .u32, .max = 100000, .forms = "0..100000 (0059 bounded spin cycles for proj_coef_kernel tail; default 2048)" },
++    .{ .name = "TF_DSV41_COALESCE_MODE", .scope = .dsv41, .kind = .u32, .max = 3, .forms = "0 (off), 1 (protect 0,1,14,37-39), 2 (protect 0,1,38-39), 3 (protect 0,39) for 0091 anchor-protected free-ride expert coalescing" },
++    .{ .name = "TF_DSV41_COALESCE_SPEC_MIN", .scope = .dsv41, .kind = .u32, .max = 6, .forms = "0..6 mandatory routed experts for 1st speculative row (depth 1) in 0091 coalescing (default 2)" },
++    .{ .name = "TF_DSV41_COALESCE_SPEC_DEEP", .scope = .dsv41, .kind = .u32, .max = 6, .forms = "0..6 mandatory routed experts for deeper speculative rows (depth >= 2) in 0091 coalescing (default 1)" },
++    .{ .name = "TF_DSV41_COALESCE_TAU", .scope = .dsv41, .kind = .real, .forms = "0.0..1.0 normalized weight threshold for mandatory speculative experts in 0091 coalescing (default 0.35)" },
++    .{ .name = "TF_DSV41_COALESCE_MIN_ROWS", .scope = .dsv41, .kind = .u32, .max = 64, .forms = "2..64 minimum decode window rows n to activate 0091 coalescing (default 2)" },
++    .{ .name = "TF_DSV41_COALESCE_WIDE_ANCHORS", .scope = .dsv41, .kind = .u32, .max = 16, .forms = "2..16 anchor count threshold for wide-batch 0091 coalescing (default 3)" },
++    .{ .name = "TF_DSV41_COALESCE_WIDE_MIN", .scope = .dsv41, .kind = .u32, .max = 6, .forms = "0..6 mandatory routed experts for depth 1 when n_anchors >= WIDE_ANCHORS (default 2)" },
++    .{ .name = "TF_DSV41_COALESCE_WIDE_DEEP", .scope = .dsv41, .kind = .u32, .max = 6, .forms = "0..6 mandatory routed experts for depth >= 2 when n_anchors >= WIDE_ANCHORS (default 1)" },
++    .{ .name = "TF_DSV41_COALESCE_WIDE_TAU", .scope = .dsv41, .kind = .real, .forms = "0.0..1.0 normalized weight threshold when n_anchors >= WIDE_ANCHORS (default 0.40)" },
+     .{ .name = "TF_DSV41_NUC_COMPACT", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0060 lossless 272 B/row BF16+u16 target nucleus gather + 4-pass 32-bit radix; default 1)" },
+     .{ .name = "TF_DSV41_CUDA_FUSE_DEC", .scope = .dsv41, .kind = .flag, .forms = "0 or 1 (0114b native sm_121 CUDA Engram _fuse_dec epilogue; default 1)" },
+     .{ .name = "TF_DSV41_DSPARK_BLOCK", .scope = .metal, .kind = .u32, .forms = "a whole DSpark block of 1 to 15 drafts, 0 for the checkpoint's (default 7)" },

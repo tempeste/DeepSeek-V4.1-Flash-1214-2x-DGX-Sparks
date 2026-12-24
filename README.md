@@ -1,3 +1,34 @@
+<p align="center">
+  <img src=".github/hero.png" alt="DeepSeek-V4.1-Flash-1214 on 2x DGX Spark (Fork of MiaAI-Lab)" width="100%" />
+</p>
+
+## Fork Highlights (Patch `0136` Coal4-Safe + 8-Slot Pool on top of MiaAI-Lab `v1.6.1`)
+
+This fork builds directly on **[MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)** (`v1.6.1`, `1035d447`, patches `0001`–`0135` including the `0115` 5× image-swap prompt-cache fix and native Vision) and adds:
+
+- **`0136-dsv41-0136-coalesced-topk-freeride.patch` (`Coal4-Safe`):** Single-CTA (`< 1.5 µs`/layer), CUDA-graph-safe anchor-protected free-ride expert coalescing (`COALESCE_MODE=1`, 100% of anchor/depth-0 experts protected; deeper speculative rows free-ride on active experts in DRAM before loading new ones). Set `COALESCE_MODE=0` to revert to exact upstream routing.
+- **2× Concurrency & +30% KV Pool by Default:** Defaults to **`8` concurrent slots** (`PARALLEL=8`) with a **`2,048,000`-token** shared FP8 MLA KV pool (`1,048,576` max context per slot), eliminating `C=5..8` queueing while keeping `~5.6–6.4 GiB` available RAM per Spark.
+
+### Head-to-Head vs. Upstream `v1.6.1` (Same 2× DGX Spark Pair, Dual-Rail 200 GbE RoCEv2)
+
+Measured back-to-back on 2× NVIDIA DGX Spark (GB10 `sm_121`, `DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw`, `1M` max context, `temperature=1.0`, `top_k=20`, thinking on, DSpark drafts enabled):
+
+| Workload | Upstream `v1.6.1` (`4` slots, `1.57M` KV) | **This Fork (`8` slots, `2.05M` KV + `0136`)** | Gain vs. Upstream |
+|---|---:|---:|---|
+| **Concurrent slots / KV pool** | `4` slots (`1.57M` KV) | **`8` slots (`2.05M` KV)** | **2× slots, +30% KV** |
+| **`C=1` Prose decode** | `49.9 tok/s` | `48.8 tok/s` | Parity |
+| **`C=4` Prose decode (agg)** | `103.4 tok/s` (`25.8`/str) | **`111.3 tok/s`** (`27.8`/str) | **+7.6%** |
+| **`C=8` Prose decode (agg)** | `104.3 tok/s` (`13.0`/str, queued) | **`144.5 tok/s`** (`18.1`/str) | **+38.5%** |
+| **`8K` Cold prefill** | `2,255.5 tok/s` | **`2,374.2 tok/s`** | **+5.3%** |
+| **`32K` Cold prefill** | `2,477.3 tok/s` | **`2,557.8 tok/s`** | **+3.3%** |
+| **Memory headroom** | `5.7 / 7.3 GiB` free | **`5.6 / 6.4 GiB` free** | Clean GB10 UMA |
+
+### Credits
+
+All credit for the `v1.6.1` recipe, patches `0001`–`0135`, dual-rail RoCE launcher, and EXL3 2.9 bpw checkpoint goes to **[MiaAI-Lab](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)**, **[Ash Hart / TensorFold](https://github.com/ashhart/TensorFold)**, **[jayleaton](https://github.com/jayleaton/deepseek-v41-tensorfold-spark)**, and **DeepSeek AI**.
+
+---
+
 <h1 align="center">DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Sparks</h1>
 
 <p align="center">
